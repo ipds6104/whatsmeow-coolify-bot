@@ -68,6 +68,13 @@ type EventHandler struct {
 	deadLetterQueue []*PendingWebhook
 	retryNotify     chan struct{}
 	stopRetry       chan struct{}
+	onClientOutdated func(context.Context)
+}
+
+func (h *EventHandler) SetOnClientOutdated(fn func(context.Context)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onClientOutdated = fn
 }
 
 func NewEventHandler(
@@ -204,6 +211,17 @@ func (h *EventHandler) HandleEvent(rawEvt interface{}) {
 	case *events.Disconnected:
 		log.Println("[WHATSMEOW] Koneksi WhatsApp terputus sementara (wifi/jaringan). Supervisor akan reconnect.")
 		h.recordEvent("Disconnected", "Koneksi WhatsApp terputus sementara")
+
+	case *events.ClientOutdated:
+		log.Println("[WHATSMEOW] Server WhatsApp menolak koneksi (405 ClientOutdated). Menyinkronkan WAVersion terbaru...")
+		h.recordEvent("ClientOutdated", "405 ClientOutdated - refreshing WAVersion")
+		h.mu.RLock()
+		onOutdated := h.onClientOutdated
+		h.mu.RUnlock()
+		if onOutdated != nil {
+			go onOutdated(ctx)
+		}
+		_ = h.notifier.Notify(ctx, ":warning: **WhatsApp ClientOutdated (405)** terdeteksi. Menyinkronkan versi WhatsApp Web terbaru secara otomatis sebelum reconnect...")
 
 	case *events.LoggedOut:
 		reasonStr := fmt.Sprintf("%v", evt.Reason)

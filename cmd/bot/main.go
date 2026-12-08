@@ -124,6 +124,7 @@ func main() {
 
 	// 5. Inbound Whatsmeow Event Handler
 	evtHandler := waAdapter.NewEventHandler(sessionService, notifier, pgStore, cfg.WebhookURL, cfg.WebhookRole)
+	evtHandler.SetOnClientOutdated(clientAdapter.ForceSyncWAVersion)
 	clientAdapter.AddEventHandler(evtHandler.HandleEvent)
 
 	// 6. Inbound REST API Server

@@ -36,13 +36,15 @@ type cachedGroup struct {
 
 // ClientAdapter wraps *whatsmeow.Client to implement ports.WhatsAppClientPort.
 type ClientAdapter struct {
-	client       *whatsmeow.Client
-	container    *sqlstore.Container
-	waLogger     waLog.Logger
-	handlers     []func(evt interface{})
-	mu           sync.RWMutex
-	groupCache   map[types.JID]cachedGroup
-	groupCacheMu sync.RWMutex
+	client          *whatsmeow.Client
+	container       *sqlstore.Container
+	waLogger        waLog.Logger
+	handlers        []func(evt interface{})
+	mu              sync.RWMutex
+	groupCache      map[types.JID]cachedGroup
+	groupCacheMu    sync.RWMutex
+	versionMu       sync.Mutex
+	lastVersionSync time.Time
 }
 
 var _ ports.WhatsAppClientPort = (*ClientAdapter)(nil)
@@ -106,6 +108,8 @@ func (c *ClientAdapter) ensureValidDevice(ctx context.Context) error {
 }
 
 func (c *ClientAdapter) Connect() error {
+	c.syncWAVersionIfNeeded(context.Background(), false)
+
 	if err := c.ensureValidDevice(context.Background()); err != nil {
 		return err
 	}
@@ -120,6 +124,66 @@ func (c *ClientAdapter) Connect() error {
 		return c.getClient().Connect()
 	}
 	return err
+}
+
+// ForceSyncWAVersion refreshes the WhatsApp Web client version from web.whatsapp.com
+// with a short safety cooldown (1 minute) to prevent hammering on repeated 405 events.
+func (c *ClientAdapter) ForceSyncWAVersion(ctx context.Context) {
+	c.syncWAVersionIfNeeded(ctx, true)
+}
+
+func (c *ClientAdapter) syncWAVersionIfNeeded(ctx context.Context, force bool) {
+	cooldown := time.Hour
+	if force {
+		cooldown = time.Minute
+	}
+	_ = syncWAVersionWithCooldown(
+		ctx,
+		&c.versionMu,
+		&c.lastVersionSync,
+		cooldown,
+		func(fetchCtx context.Context) (*store.WAVersionContainer, error) {
+			httpClient := &http.Client{Timeout: 8 * time.Second}
+			return whatsmeow.GetLatestVersion(fetchCtx, httpClient)
+		},
+	)
+}
+
+func syncWAVersionWithCooldown(
+	ctx context.Context,
+	mu *sync.Mutex,
+	lastSync *time.Time,
+	cooldown time.Duration,
+	fetchLatest func(context.Context) (*store.WAVersionContainer, error),
+) bool {
+	mu.Lock()
+	if !lastSync.IsZero() && time.Since(*lastSync) < cooldown {
+		mu.Unlock()
+		return false
+	}
+	*lastSync = time.Now()
+	mu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	latestVer, err := fetchLatest(fetchCtx)
+	if err != nil {
+		log.Printf("[WHATSMEOW] Gagal mengambil versi terbaru web.whatsapp.com (pakai versi bawaan %s): %v", store.GetWAVersion().String(), err)
+		return false
+	}
+	if latestVer == nil || latestVer.IsZero() {
+		return false
+	}
+
+	current := store.GetWAVersion()
+	if current != *latestVer {
+		store.SetWAVersion(*latestVer)
+		log.Printf("[WHATSMEOW] WAVersion diperbarui dinamis: %s -> %s", current.String(), latestVer.String())
+	} else {
+		log.Printf("[WHATSMEOW] WAVersion sudah sinkron dengan web.whatsapp.com: %s", latestVer.String())
+	}
+	return true
 }
 
 func (c *ClientAdapter) Disconnect() {

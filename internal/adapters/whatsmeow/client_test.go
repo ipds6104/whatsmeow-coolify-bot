@@ -3,11 +3,15 @@ package whatsmeow
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
+	"sync"
 	"testing"
+	"time"
 
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -146,5 +150,63 @@ func TestResolveMentions_1on1_NoFakeLID(t *testing.T) {
 	}
 	if len(mentions) != 1 || mentions[0] != "6289625345646@s.whatsapp.net" {
 		t.Errorf("expected only [6289625345646@s.whatsapp.net], got %v", mentions)
+	}
+}
+
+func TestSyncWAVersionWithCooldown(t *testing.T) {
+	orig := store.GetWAVersion()
+	t.Cleanup(func() { store.SetWAVersion(orig) })
+
+	var mu sync.Mutex
+	var lastSync time.Time
+	calls := 0
+
+	nextVer := store.WAVersionContainer{2, 3000, 1099999999}
+	ok := syncWAVersionWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSync,
+		time.Minute,
+		func(ctx context.Context) (*store.WAVersionContainer, error) {
+			calls++
+			return &nextVer, nil
+		},
+	)
+	if !ok || calls != 1 {
+		t.Fatalf("expected first sync to succeed with 1 call, got ok=%v calls=%d", ok, calls)
+	}
+	if store.GetWAVersion() != nextVer {
+		t.Fatalf("expected WAVersion %v, got %v", nextVer, store.GetWAVersion())
+	}
+
+	// Second call within cooldown should be skipped
+	ok2 := syncWAVersionWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSync,
+		time.Minute,
+		func(ctx context.Context) (*store.WAVersionContainer, error) {
+			calls++
+			return &nextVer, nil
+		},
+	)
+	if ok2 || calls != 1 {
+		t.Fatalf("expected cooldown to skip second call, got ok=%v calls=%d", ok2, calls)
+	}
+
+	// Error from fetcher should leave existing WAVersion intact
+	lastSync = time.Time{}
+	ok3 := syncWAVersionWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSync,
+		time.Minute,
+		func(ctx context.Context) (*store.WAVersionContainer, error) {
+			calls++
+			return nil, errors.New("network unreachable")
+		},
+	)
+	if ok3 || calls != 2 || store.GetWAVersion() != nextVer {
+		t.Fatalf("expected fallback to keep %v on error, got ok=%v calls=%d ver=%v", nextVer, ok3, calls, store.GetWAVersion())
 	}
 }
