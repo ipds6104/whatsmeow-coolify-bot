@@ -125,6 +125,12 @@ func main() {
 	// 5. Inbound Whatsmeow Event Handler
 	evtHandler := waAdapter.NewEventHandler(sessionService, notifier, pgStore, cfg.WebhookURL, cfg.WebhookRole)
 	evtHandler.SetOnClientOutdated(clientAdapter.ForceSyncWAVersion)
+	evtHandler.SetOnConnected(func(cbCtx context.Context) {
+		if err := clientAdapter.EnsurePresenceAvailable(cbCtx, true); err != nil {
+			log.Printf("[WHATSMEOW] Warn: failed to set available presence on connect: %v", err)
+		}
+	})
+	evtHandler.SetOnDisconnected(clientAdapter.ResetPresenceState)
 	clientAdapter.AddEventHandler(evtHandler.HandleEvent)
 
 	// 6. Inbound REST API Server

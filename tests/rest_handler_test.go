@@ -310,3 +310,47 @@ func TestREST_AuthMiddlewareQueryKey(t *testing.T) {
 	}
 }
 
+func TestREST_SendPresence_Returns503WhenDisconnected(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "wa_rest_disc_test_*")
+	if err != nil {
+		t.Fatalf("temp dir error: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	mockCli := &MockClient{connected: false, loggedIn: true}
+	mockNotif := &MockNotifier{}
+	mockStore := &MockStore{}
+	guard := antiban.NewGuard("relaxed")
+	fileStore, err := backup.NewFileStore(tempDir)
+	if err != nil {
+		t.Fatalf("file store error: %v", err)
+	}
+
+	sessionSvc := service.NewSessionService(mockCli, mockNotif, mockStore, "6281234567890", "TestBot")
+	waSvc := service.NewWhatsAppService(mockCli, guard, mockStore, audio.NewProcessor())
+	backupSvc := service.NewBackupService(mockCli, mockStore, fileStore)
+
+	router := rest.NewRouter(rest.RouterConfig{
+		APIKey:          "secret-key-123",
+		SessionService:  sessionSvc,
+		WhatsAppService: waSvc,
+		BackupService:   backupSvc,
+	})
+
+	payload := map[string]interface{}{
+		"recipient": "6289625345646@s.whatsapp.net",
+		"presence":  "composing",
+	}
+	body, _ := json.Marshal(payload)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/chats/presence", bytes.NewReader(body))
+	req.Header.Set("X-API-Key", "secret-key-123")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected status 503 when disconnected, got %d (body: %s)", w.Code, w.Body.String())
+	}
+}
+

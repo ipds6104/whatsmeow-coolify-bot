@@ -210,3 +210,128 @@ func TestSyncWAVersionWithCooldown(t *testing.T) {
 		t.Fatalf("expected fallback to keep %v on error, got ok=%v calls=%d ver=%v", nextVer, ok3, calls, store.GetWAVersion())
 	}
 }
+
+func TestNormalizeChatPresenceTarget(t *testing.T) {
+	adapter := &ClientAdapter{}
+	lidStore := &mockLIDStore{
+		lidToPN: map[string]string{
+			"110754405564618": "6285772372655",
+		},
+	}
+
+	// 1. LID target resolves to canonical PN JID
+	gotPN, err := normalizeChatPresenceTarget(context.Background(), lidStore, adapter.parseJID, "110754405564618:0@lid")
+	if err != nil {
+		t.Fatalf("unexpected error resolving LID: %v", err)
+	}
+	if gotPN.String() != "6285772372655@s.whatsapp.net" {
+		t.Errorf("expected 6285772372655@s.whatsapp.net, got %s", gotPN.String())
+	}
+
+	// 2. Device suffix on phone JID is stripped via ToNonAD()
+	gotPhone, err := normalizeChatPresenceTarget(context.Background(), lidStore, adapter.parseJID, "6289625345646:2@s.whatsapp.net")
+	if err != nil {
+		t.Fatalf("unexpected error normalizing PN JID: %v", err)
+	}
+	if gotPhone.String() != "6289625345646@s.whatsapp.net" {
+		t.Errorf("expected 6289625345646@s.whatsapp.net, got %s", gotPhone.String())
+	}
+
+	// 3. Group JID remains unchanged
+	gotGroup, err := normalizeChatPresenceTarget(context.Background(), lidStore, adapter.parseJID, "120363432293033316@g.us")
+	if err != nil {
+		t.Fatalf("unexpected error normalizing group JID: %v", err)
+	}
+	if gotGroup.String() != "120363432293033316@g.us" {
+		t.Errorf("expected 120363432293033316@g.us, got %s", gotGroup.String())
+	}
+
+	// 4. Unknown LID falls back to non-AD LID without failing
+	gotUnknownLID, err := normalizeChatPresenceTarget(context.Background(), lidStore, adapter.parseJID, "999999999999999@lid")
+	if err != nil {
+		t.Fatalf("unexpected error on unknown LID fallback: %v", err)
+	}
+	if gotUnknownLID.String() != "999999999999999@lid" {
+		t.Errorf("expected 999999999999999@lid, got %s", gotUnknownLID.String())
+	}
+}
+
+func TestEnsureOnlinePresenceWithCooldown(t *testing.T) {
+	var mu sync.Mutex
+	var lastSent time.Time
+	sendCalls := 0
+	forcedReceipts := false
+
+	// 1. First call sends available presence
+	err := ensureOnlinePresenceWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSent,
+		20*time.Minute,
+		false,
+		true,
+		func(ctx context.Context) error {
+			sendCalls++
+			return nil
+		},
+		func(v bool) { forcedReceipts = v },
+	)
+	if err != nil || sendCalls != 1 {
+		t.Fatalf("expected 1 send call with nil err, got err=%v calls=%d", err, sendCalls)
+	}
+
+	// 2. Second non-forced call within cooldown is skipped
+	err = ensureOnlinePresenceWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSent,
+		20*time.Minute,
+		false,
+		true,
+		func(ctx context.Context) error {
+			sendCalls++
+			return nil
+		},
+		func(v bool) { forcedReceipts = v },
+	)
+	if err != nil || sendCalls != 1 {
+		t.Fatalf("expected cooldown to skip second call, got err=%v calls=%d", err, sendCalls)
+	}
+
+	// 3. Forced call (e.g. reconnect) bypasses cooldown
+	err = ensureOnlinePresenceWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSent,
+		20*time.Minute,
+		true,
+		true,
+		func(ctx context.Context) error {
+			sendCalls++
+			return nil
+		},
+		func(v bool) { forcedReceipts = v },
+	)
+	if err != nil || sendCalls != 2 {
+		t.Fatalf("expected force=true to bypass cooldown, got err=%v calls=%d", err, sendCalls)
+	}
+
+	// 4. Empty PushName enables forceActiveReceipts fallback without failing
+	lastSent = time.Time{}
+	err = ensureOnlinePresenceWithCooldown(
+		context.Background(),
+		&mu,
+		&lastSent,
+		20*time.Minute,
+		true,
+		false,
+		func(ctx context.Context) error {
+			sendCalls++
+			return nil
+		},
+		func(v bool) { forcedReceipts = v },
+	)
+	if err != nil || !forcedReceipts || sendCalls != 2 {
+		t.Fatalf("expected empty PushName fallback to set forcedReceipts=true, got err=%v forced=%v calls=%d", err, forcedReceipts, sendCalls)
+	}
+}

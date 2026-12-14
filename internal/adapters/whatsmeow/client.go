@@ -36,15 +36,17 @@ type cachedGroup struct {
 
 // ClientAdapter wraps *whatsmeow.Client to implement ports.WhatsAppClientPort.
 type ClientAdapter struct {
-	client          *whatsmeow.Client
-	container       *sqlstore.Container
-	waLogger        waLog.Logger
-	handlers        []func(evt interface{})
-	mu              sync.RWMutex
-	groupCache      map[types.JID]cachedGroup
-	groupCacheMu    sync.RWMutex
-	versionMu       sync.Mutex
-	lastVersionSync time.Time
+	client                *whatsmeow.Client
+	container             *sqlstore.Container
+	waLogger              waLog.Logger
+	handlers              []func(evt interface{})
+	mu                    sync.RWMutex
+	groupCache            map[types.JID]cachedGroup
+	groupCacheMu          sync.RWMutex
+	versionMu             sync.Mutex
+	lastVersionSync       time.Time
+	presenceMu            sync.Mutex
+	lastPresenceAvailable time.Time
 }
 
 var _ ports.WhatsAppClientPort = (*ClientAdapter)(nil)
@@ -93,6 +95,9 @@ func (c *ClientAdapter) ResetDevice(ctx context.Context) error {
 		newClient.AddEventHandler(handler)
 	}
 	c.client = newClient
+	c.presenceMu.Lock()
+	c.lastPresenceAvailable = time.Time{}
+	c.presenceMu.Unlock()
 	log.Println("[WHATSMEOW-SELF-HEAL] Fresh device store and whatsmeow client re-initialized.")
 	return nil
 }
@@ -187,10 +192,87 @@ func syncWAVersionWithCooldown(
 }
 
 func (c *ClientAdapter) Disconnect() {
+	c.ResetPresenceState()
 	client := c.getClient()
 	if client != nil {
 		client.Disconnect()
 	}
+}
+
+// ResetPresenceState clears the cached available-presence timestamp so the next
+// connect or composing update re-announces online presence to WhatsApp.
+func (c *ClientAdapter) ResetPresenceState() {
+	c.presenceMu.Lock()
+	c.lastPresenceAvailable = time.Time{}
+	c.presenceMu.Unlock()
+}
+
+// EnsurePresenceAvailable marks the linked client as online (`available`) on WhatsApp
+// when connected and logged in, with a safety cooldown unless force is true.
+func (c *ClientAdapter) EnsurePresenceAvailable(ctx context.Context, force bool) error {
+	client := c.getClient()
+	if client == nil || !client.IsConnected() {
+		return nil
+	}
+	if client.Store == nil || client.Store.ID == nil {
+		return nil
+	}
+
+	hasPushName := len(client.Store.PushName) > 0
+	return ensureOnlinePresenceWithCooldown(
+		ctx,
+		&c.presenceMu,
+		&c.lastPresenceAvailable,
+		20*time.Minute,
+		force,
+		hasPushName,
+		func(sendCtx context.Context) error {
+			err := client.SendPresence(sendCtx, types.PresenceAvailable)
+			if err == nil {
+				log.Printf("[WHATSMEOW] Marked client presence as available (PushName=%q)", client.Store.PushName)
+			}
+			return err
+		},
+		client.SetForceActiveDeliveryReceipts,
+	)
+}
+
+func ensureOnlinePresenceWithCooldown(
+	ctx context.Context,
+	mu *sync.Mutex,
+	lastSent *time.Time,
+	cooldown time.Duration,
+	force bool,
+	hasPushName bool,
+	sendAvailable func(context.Context) error,
+	forceActiveReceipts func(bool),
+) error {
+	mu.Lock()
+	if !force && !lastSent.IsZero() && time.Since(*lastSent) < cooldown {
+		mu.Unlock()
+		return nil
+	}
+	mu.Unlock()
+
+	if !hasPushName {
+		if forceActiveReceipts != nil {
+			forceActiveReceipts(true)
+		}
+		log.Println("[WHATSMEOW] Warn: Store.PushName is empty; enabled active delivery receipts fallback instead of SendPresence(available)")
+		mu.Lock()
+		*lastSent = time.Now()
+		mu.Unlock()
+		return nil
+	}
+
+	if err := sendAvailable(ctx); err != nil {
+		return err
+	}
+
+	mu.Lock()
+	*lastSent = time.Now()
+	mu.Unlock()
+	return nil
 }
 
 func (c *ClientAdapter) IsConnected() bool {
@@ -639,10 +721,35 @@ func (c *ClientAdapter) GetJoinedGroups(ctx context.Context) ([]domain.GroupInfo
 }
 
 
-func (c *ClientAdapter) SendChatPresence(ctx context.Context, to string, state string) error {
-	recipientJID, err := c.parseJID(to)
+func normalizeChatPresenceTarget(
+	ctx context.Context,
+	lidStore lidStoreReader,
+	parseFn func(string) (types.JID, error),
+	to string,
+) (types.JID, error) {
+	recipientJID, err := parseFn(to)
 	if err != nil {
-		return fmt.Errorf("invalid recipient JID %q: %w", to, err)
+		return types.JID{}, fmt.Errorf("invalid recipient JID %q: %w", to, err)
+	}
+	recipientJID = recipientJID.ToNonAD()
+	if recipientJID.Server == types.HiddenUserServer && lidStore != nil {
+		if pnJID, lookupErr := lidStore.GetPNForLID(ctx, recipientJID); lookupErr == nil && !pnJID.IsEmpty() {
+			return pnJID.ToNonAD(), nil
+		}
+	}
+	return recipientJID, nil
+}
+
+func (c *ClientAdapter) SendChatPresence(ctx context.Context, to string, state string) error {
+	client := c.getClient()
+	var lidStore lidStoreReader
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		lidStore = client.Store.LIDs
+	}
+
+	recipientJID, err := normalizeChatPresenceTarget(ctx, lidStore, c.parseJID, to)
+	if err != nil {
+		return err
 	}
 
 	var chatPresence types.ChatPresence
@@ -655,7 +762,13 @@ func (c *ClientAdapter) SendChatPresence(ctx context.Context, to string, state s
 		chatPresence = types.ChatPresenceComposing
 	}
 
-	return c.getClient().SendChatPresence(ctx, recipientJID, chatPresence, types.ChatPresenceMediaText)
+	if chatPresence == types.ChatPresenceComposing {
+		if err := c.EnsurePresenceAvailable(ctx, false); err != nil {
+			log.Printf("[WHATSMEOW] Warn: failed to ensure available presence before composing to %s: %v", recipientJID.String(), err)
+		}
+	}
+
+	return client.SendChatPresence(ctx, recipientJID, chatPresence, types.ChatPresenceMediaText)
 }
 
 func (c *ClientAdapter) GetProfilePicture(ctx context.Context, jidStr string, preview bool) (*domain.ProfilePictureResult, error) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -257,6 +258,11 @@ func (h *MessageHandler) SendPresence(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.waService.SendChatPresence(r.Context(), target, presenceState); err != nil {
+		log.Printf("[REST] SendPresence failed for %s (%s): %v", target, presenceState, err)
+		if errors.Is(err, domain.ErrNotConnected) || errors.Is(err, domain.ErrNotLoggedIn) {
+			WriteError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

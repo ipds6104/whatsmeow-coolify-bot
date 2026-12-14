@@ -66,15 +66,29 @@ type EventHandler struct {
 	retryMu         sync.Mutex
 	retryQueue      []*PendingWebhook
 	deadLetterQueue []*PendingWebhook
-	retryNotify     chan struct{}
-	stopRetry       chan struct{}
+	retryNotify      chan struct{}
+	stopRetry        chan struct{}
 	onClientOutdated func(context.Context)
+	onConnected      func(context.Context)
+	onDisconnected   func()
 }
 
 func (h *EventHandler) SetOnClientOutdated(fn func(context.Context)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onClientOutdated = fn
+}
+
+func (h *EventHandler) SetOnConnected(fn func(context.Context)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onConnected = fn
+}
+
+func (h *EventHandler) SetOnDisconnected(fn func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onDisconnected = fn
 }
 
 func NewEventHandler(
@@ -206,11 +220,23 @@ func (h *EventHandler) HandleEvent(rawEvt interface{}) {
 		log.Println("[WHATSMEOW] Terhubung ke WhatsApp server")
 		h.sessionService.UpdateLastSeen()
 		h.recordEvent("Connected", "Terhubung ke WhatsApp server")
+		h.mu.RLock()
+		onConnected := h.onConnected
+		h.mu.RUnlock()
+		if onConnected != nil {
+			go onConnected(ctx)
+		}
 		_ = h.notifier.Notify(ctx, ":white_check_mark: **WhatsApp tersambung.** Layanan REST API siap menerima permintaan.")
 
 	case *events.Disconnected:
 		log.Println("[WHATSMEOW] Koneksi WhatsApp terputus sementara (wifi/jaringan). Supervisor akan reconnect.")
 		h.recordEvent("Disconnected", "Koneksi WhatsApp terputus sementara")
+		h.mu.RLock()
+		onDisconnected := h.onDisconnected
+		h.mu.RUnlock()
+		if onDisconnected != nil {
+			onDisconnected()
+		}
 
 	case *events.ClientOutdated:
 		log.Println("[WHATSMEOW] Server WhatsApp menolak koneksi (405 ClientOutdated). Menyinkronkan WAVersion terbaru...")

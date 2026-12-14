@@ -215,8 +215,11 @@ func (w *WhatsAppServiceImpl) GetAllRecentMessages(ctx context.Context, limit in
 }
 
 func (w *WhatsAppServiceImpl) SendChatPresence(ctx context.Context, to string, state string) error {
-	if !w.client.IsConnected() || !w.client.IsLoggedIn() {
-		return nil
+	if !w.client.IsConnected() {
+		return domain.ErrNotConnected
+	}
+	if !w.client.IsLoggedIn() {
+		return domain.ErrNotLoggedIn
 	}
 	return w.client.SendChatPresence(ctx, to, state)
 }

@@ -611,4 +611,35 @@ func TestEventHandler_NonRetryable4xx_NoHoLBlocking(t *testing.T) {
 	}
 }
 
+func TestEventHandler_PresenceCallbacksOnConnectAndDisconnect(t *testing.T) {
+	mockCli := &MockClient{connected: true, loggedIn: true}
+	mockNotif := &MockNotifier{}
+	mockStore := &MockStore{}
+	sessionSvc := service.NewSessionService(mockCli, mockNotif, mockStore, "6281234567890", "TestBot")
+
+	evtHandler := waAdapter.NewEventHandler(sessionSvc, mockNotif, mockStore, "", "primary_bot")
+	defer evtHandler.Stop()
+
+	connectedCh := make(chan struct{}, 1)
+	disconnectedCalls := 0
+	evtHandler.SetOnConnected(func(_ context.Context) {
+		connectedCh <- struct{}{}
+	})
+	evtHandler.SetOnDisconnected(func() {
+		disconnectedCalls++
+	})
+
+	evtHandler.HandleEvent(&events.Connected{})
+	select {
+	case <-connectedCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected onConnected callback to fire on *events.Connected")
+	}
+
+	evtHandler.HandleEvent(&events.Disconnected{})
+	if disconnectedCalls != 1 {
+		t.Fatalf("expected onDisconnected callback to be called once, got %d", disconnectedCalls)
+	}
+}
+
 
