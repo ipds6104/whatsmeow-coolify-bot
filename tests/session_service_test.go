@@ -2,6 +2,8 @@ package tests
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ type MockClient struct {
 	loggedIn  bool
 	pairCode  string
 	pairErr   error
+	pairCalls int
 	connectErr error
 	sentMsgs  []string
 }
@@ -48,6 +51,7 @@ func (m *MockClient) GetDeviceLID() string {
 }
 
 func (m *MockClient) PairPhone(ctx context.Context, phone string, clientDisplayName string) (string, error) {
+	m.pairCalls++
 	if m.pairErr != nil {
 		return "", m.pairErr
 	}
@@ -322,5 +326,57 @@ func TestSessionService_QRCode(t *testing.T) {
 	}
 	if qr.QRCode != "2@mock_qr_code_string,1234,5678" {
 		t.Errorf("unexpected qr code: %s", qr.QRCode)
+	}
+}
+
+func TestSessionService_StartWithoutSessionConnectsWithoutPairingSpam(t *testing.T) {
+	mockCli := &MockClient{loggedIn: false, connected: false}
+	mockNotif := &MockNotifier{}
+	mockStore := &MockStore{}
+
+	svc := service.NewSessionService(mockCli, mockNotif, mockStore, "6281234567890", "TestBot")
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("expected start to succeed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if !mockCli.IsConnected() {
+		t.Errorf("expected client to connect for QR readiness")
+	}
+	if mockCli.pairCalls != 0 {
+		t.Errorf("expected 0 automatic PairPhone calls on startup, got %d", mockCli.pairCalls)
+	}
+}
+
+func TestSessionService_AutoPairingStopsImmediatelyOn429(t *testing.T) {
+	mockCli := &MockClient{
+		loggedIn:  false,
+		connected: true,
+		pairErr:   errors.New("info query returned status 429: rate-overlimit"),
+	}
+	mockNotif := &MockNotifier{}
+	mockStore := &MockStore{}
+
+	svc := service.NewSessionService(mockCli, mockNotif, mockStore, "6281234567890", "TestBot")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	go svc.SupervisorLoop(ctx)
+	svc.TriggerLoggedOut("401: logged out from another device")
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(mockNotif.notifs) >= 3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if mockCli.pairCalls != 1 {
+		t.Errorf("expected auto-pairing to stop after 1st 429 error, got %d calls", mockCli.pairCalls)
+	}
+	joined := strings.Join(mockNotif.notifs, "\n")
+	if !strings.Contains(joined, "429") || !strings.Contains(joined, "exhausted:") {
+		t.Errorf("expected 429 stop and exhausted notifications, got: %s", joined)
 	}
 }

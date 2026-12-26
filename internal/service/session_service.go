@@ -53,16 +53,13 @@ func NewSessionService(
 	return s
 }
 
-// Start checks whether a persistent session exists in Postgres. If not, it requests pairing.
+// Start checks whether a persistent session exists in Postgres. If not, it connects for QR pairing
+// without auto-requesting PairPhone codes on every restart (prevents 429 rate-limit loops).
 func (s *SessionServiceImpl) Start(ctx context.Context) error {
 	if !s.client.IsLoggedIn() {
-		log.Println("Device belum ter-link di Postgres, memulai alur pairing code...")
-		if s.phoneNumber != "" {
-			go func() {
-				if err := s.requestPairingWithRetry(context.Background(), s.phoneNumber); err != nil {
-					log.Printf("initial pairing failed: %v", err)
-				}
-			}()
+		log.Println("Device belum ter-link di Postgres. Menyambungkan socket untuk QR code; gunakan POST /api/v1/session/pair bila ingin pairing code manual.")
+		if err := s.client.Connect(); err != nil {
+			log.Printf("initial connect for QR failed (supervisor will retry): %v", err)
 		}
 		return nil
 	}
@@ -269,10 +266,10 @@ func (s *SessionServiceImpl) SupervisorLoop(ctx context.Context) {
 }
 
 func (s *SessionServiceImpl) requestPairingWithRetry(ctx context.Context, phone string) error {
-	const maxAttempts = 20
+	const maxAttempts = 3
 	interval := 3 * time.Minute
 
-	_ = s.notifier.Notify(ctx, fmt.Sprintf("⏳ **Menginisialisasi WhatsApp Pairing...**\nNomor: `%s`\nSedang meminta kode pairing 8-digit ke server WhatsApp...", phone))
+	_ = s.notifier.Notify(ctx, fmt.Sprintf("⏳ **Menginisialisasi WhatsApp Pairing...**\nNomor: `%s`\nSedang meminta kode pairing 8-digit ke server WhatsApp (maks %d percobaan)...", phone, maxAttempts))
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		select {
@@ -284,7 +281,9 @@ func (s *SessionServiceImpl) requestPairingWithRetry(ctx context.Context, phone 
 		if !s.client.IsConnected() {
 			if err := s.client.Connect(); err != nil {
 				log.Printf("connect before pair failed: %v", err)
-				time.Sleep(10 * time.Second)
+				if attempt < maxAttempts {
+					time.Sleep(10 * time.Second)
+				}
 				continue
 			}
 			time.Sleep(1500 * time.Millisecond)
@@ -295,11 +294,12 @@ func (s *SessionServiceImpl) requestPairingWithRetry(ctx context.Context, phone 
 			log.Printf("PairPhone attempt %d error: %v", attempt, err)
 			errStr := err.Error()
 			if strings.Contains(errStr, "429") || strings.Contains(errStr, "rate-overlimit") {
-				_ = s.notifier.Notify(ctx, fmt.Sprintf("⏳ **WhatsApp Rate Limit (429 Cooldown)**: WhatsApp server membatasi frekuensi pairing untuk nomor `%s`.\nSistem otomatis menunggu cooldown 5 menit agar WhatsApp membuka blokir kembali...", phone))
-				time.Sleep(5 * time.Minute)
-			} else {
-				_ = s.notifier.Notify(ctx, fmt.Sprintf("⚠️ Percobaan pairing #%d belum berhasil: `%v`. Mencoba ulang dalam 30 detik...", attempt, err))
-				time.Sleep(30 * time.Second)
+				_ = s.notifier.Notify(ctx, fmt.Sprintf("🛑 **WhatsApp Rate Limit (429)**: Auto-pairing dihentikan agar cooldown nomor `%s` tidak diperpanjang.\nSilakan scan QR code atau panggil `POST /api/v1/session/pair` secara manual setelah cooldown selesai.", phone))
+				return fmt.Errorf("pairing rate-limited (429): %w", err)
+			}
+			if attempt < maxAttempts {
+				_ = s.notifier.Notify(ctx, fmt.Sprintf("⚠️ Percobaan pairing #%d belum berhasil: `%v`. Mencoba ulang dalam 1 menit...", attempt, err))
+				time.Sleep(1 * time.Minute)
 			}
 			continue
 		}
