@@ -960,3 +960,101 @@ func mapGroupInfo(raw *types.GroupInfo) domain.GroupInfo {
 		Participants: participants,
 	}
 }
+
+// normalizeInternationalPhone converts Indonesian/local or JID strings into "+<digits>" for whatsmeow IsOnWhatsApp.
+func normalizeInternationalPhone(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "@"); idx != -1 {
+		s = s[:idx]
+	}
+	if idx := strings.Index(s, ":"); idx != -1 {
+		s = s[:idx]
+	}
+	var digits strings.Builder
+	for _, ch := range s {
+		if ch >= '0' && ch <= '9' {
+			digits.WriteRune(ch)
+		}
+	}
+	d := digits.String()
+	if d == "" {
+		return ""
+	}
+	if strings.HasPrefix(d, "0") {
+		d = "62" + d[1:]
+	} else if strings.HasPrefix(d, "8") && len(d) >= 9 && len(d) <= 13 {
+		d = "62" + d
+	}
+	return "+" + d
+}
+
+// CheckNumbers queries WhatsApp usync via IsOnWhatsApp in bounded chunks of 50.
+func (c *ClientAdapter) CheckNumbers(ctx context.Context, phones []string) ([]domain.NumberCheckResult, error) {
+	if c.client == nil || !c.client.IsConnected() {
+		return nil, domain.ErrNotConnected
+	}
+
+	type phoneItem struct {
+		raw        string
+		normalized string
+	}
+	valid := make([]phoneItem, 0, len(phones))
+	results := make([]domain.NumberCheckResult, 0, len(phones))
+	for _, raw := range phones {
+		norm := normalizeInternationalPhone(raw)
+		if norm == "" {
+			results = append(results, domain.NumberCheckResult{
+				Query:        raw,
+				Normalized:   "",
+				IsOnWhatsApp: false,
+			})
+			continue
+		}
+		valid = append(valid, phoneItem{raw: raw, normalized: norm})
+	}
+
+	const chunkSize = 50
+	for start := 0; start < len(valid); start += chunkSize {
+		end := start + chunkSize
+		if end > len(valid) {
+			end = len(valid)
+		}
+		chunk := valid[start:end]
+		queryPhones := make([]string, len(chunk))
+		rawByNorm := make(map[string]string, len(chunk))
+		for i, item := range chunk {
+			queryPhones[i] = item.normalized
+			if _, exists := rawByNorm[item.normalized]; !exists {
+				rawByNorm[item.normalized] = item.raw
+			}
+		}
+
+		resps, err := c.client.IsOnWhatsApp(ctx, queryPhones)
+		if err != nil {
+			return nil, fmt.Errorf("IsOnWhatsApp failed: %w", err)
+		}
+		for _, r := range resps {
+			orig := rawByNorm[r.Query]
+			if orig == "" {
+				orig = r.Query
+			}
+			item := domain.NumberCheckResult{
+				Query:        orig,
+				Normalized:   r.Query,
+				IsOnWhatsApp: r.IsIn,
+			}
+			if !r.JID.IsEmpty() {
+				item.JID = r.JID.String()
+			}
+			if !r.PhoneNumber.IsEmpty() {
+				item.PhoneNumberJID = r.PhoneNumber.String()
+			}
+			if r.VerifiedName != nil && r.VerifiedName.Details != nil {
+				item.IsBusiness = true
+				item.VerifiedName = r.VerifiedName.Details.GetVerifiedName()
+			}
+			results = append(results, item)
+		}
+	}
+	return results, nil
+}

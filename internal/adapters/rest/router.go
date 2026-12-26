@@ -64,7 +64,12 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.HandleFunc("POST /api/v1/presence", msgH.SendPresence)
 	mux.HandleFunc("GET /api/v1/chats/{jid}/messages", msgH.GetChatMessages)
 	mux.HandleFunc("GET /api/v1/messages/recent", msgH.GetAllRecentMessages)
+	mux.HandleFunc("GET /api/v1/messages/{id}/status", msgH.GetMessageStatus)
 	mux.HandleFunc("GET /api/v1/antiban/stats", msgH.GetAntiBanStats)
+
+	// User number registration check endpoints (IsOnWhatsApp)
+	mux.HandleFunc("POST /api/v1/user/check", msgH.CheckNumbers)
+	mux.HandleFunc("GET /api/v1/user/check", msgH.CheckNumbers)
 
 	// Group management endpoints
 	mux.HandleFunc("GET /api/v1/groups", groupH.ListGroups)

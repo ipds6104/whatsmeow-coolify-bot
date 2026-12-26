@@ -301,3 +301,42 @@ func (w *WhatsAppServiceImpl) RevokeMessage(ctx context.Context, chatJID string,
 	return w.client.RevokeMessage(ctx, chatJID, messageID)
 }
 
+func (w *WhatsAppServiceImpl) CheckNumbers(ctx context.Context, phones []string) ([]domain.NumberCheckResult, error) {
+	if !w.client.IsConnected() {
+		return nil, domain.ErrNotConnected
+	}
+	if !w.client.IsLoggedIn() {
+		return nil, domain.ErrNotLoggedIn
+	}
+	if len(phones) == 0 {
+		return nil, fmt.Errorf("phones list cannot be empty")
+	}
+	return w.client.CheckNumbers(ctx, phones)
+}
+
+func (w *WhatsAppServiceImpl) GetMessageStatus(ctx context.Context, messageID string) (*domain.MessageStatusResult, error) {
+	if messageID == "" {
+		return nil, fmt.Errorf("message_id is required")
+	}
+	msg, err := w.store.GetMessageByID(ctx, messageID)
+	if err != nil {
+		return nil, err
+	}
+	if msg == nil {
+		return nil, domain.ErrMessageNotFound
+	}
+	status := msg.DeliveryStatus
+	if status == "" && msg.IsFromMe {
+		status = "sent"
+	}
+	return &domain.MessageStatusResult{
+		MessageID:      msg.ID,
+		ChatJID:        msg.ChatJID,
+		IsFromMe:       msg.IsFromMe,
+		Timestamp:      msg.Timestamp,
+		DeliveryStatus: status,
+		DeliveredAt:    msg.DeliveredAt,
+		ReadAt:         msg.ReadAt,
+	}, nil
+}
+

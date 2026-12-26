@@ -275,7 +275,16 @@ func (h *EventHandler) HandleEvent(rawEvt interface{}) {
 
 	case *events.Receipt:
 		h.sessionService.UpdateLastSeen()
-		h.recordEvent("Receipt", fmt.Sprintf("Type=%s Chat=%s", evt.Type, evt.Chat.String()))
+		h.recordEvent("Receipt", fmt.Sprintf("Type=%s Chat=%s Count=%d", evt.Type, evt.Chat.String(), len(evt.MessageIDs)))
+		if h.store != nil {
+			receiptType := string(evt.Type)
+			chatJID := evt.Chat.String()
+			for _, msgID := range evt.MessageIDs {
+				if err := h.store.UpdateMessageReceipt(ctx, string(msgID), chatJID, receiptType, evt.Timestamp); err != nil {
+					log.Printf("[RECEIPT] Failed updating receipt for %s (%s): %v", msgID, receiptType, err)
+				}
+			}
+		}
 	}
 }
 

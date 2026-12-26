@@ -2,12 +2,14 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/adapters/antiban"
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/adapters/audio"
@@ -353,4 +355,78 @@ func TestREST_SendPresence_Returns503WhenDisconnected(t *testing.T) {
 		t.Fatalf("expected status 503 when disconnected, got %d (body: %s)", w.Code, w.Body.String())
 	}
 }
+
+func TestREST_CheckNumbersAndMessageStatus(t *testing.T) {
+	const apiKey = "secret-key-123"
+	mockCli := &MockClient{connected: true, loggedIn: true}
+	mockNotif := &MockNotifier{}
+	mockStore := &MockStore{}
+	guard := antiban.NewGuard("relaxed")
+	tempDir := t.TempDir()
+	fileStore, err := backup.NewFileStore(tempDir)
+	if err != nil {
+		t.Fatalf("file store error: %v", err)
+	}
+	sessionSvc := service.NewSessionService(mockCli, mockNotif, mockStore, "6281234567890", "TestBot")
+	waSvc := service.NewWhatsAppService(mockCli, guard, mockStore, audio.NewProcessor())
+	backupSvc := service.NewBackupService(mockCli, mockStore, fileStore)
+	router := rest.NewRouter(rest.RouterConfig{
+		APIKey:          apiKey,
+		SessionService:  sessionSvc,
+		WhatsAppService: waSvc,
+		BackupService:   backupSvc,
+	})
+
+	// 1. POST /api/v1/user/check returns active and inactive counts
+	body := `{"phones":["081234567890","080000000000"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/user/check", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", apiKey)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for POST /api/v1/user/check, got %d (%s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"active_count":1`) || !strings.Contains(w.Body.String(), `"inactive_count":1`) {
+		t.Fatalf("unexpected check-numbers payload: %s", w.Body.String())
+	}
+
+	// 2. Save outgoing message, promote receipt delivered -> read, ensure no downgrade on late delivered
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	_ = mockStore.SaveMessage(ctx, domain.ChatMessage{
+		ID:        "MSG_RCPT_1",
+		ChatJID:   "6281234567890@s.whatsapp.net",
+		SenderJID: "628982157341@s.whatsapp.net",
+		Timestamp: now,
+		IsFromMe:  true,
+		Text:      "Halo tes",
+	})
+	_ = mockStore.UpdateMessageReceipt(ctx, "MSG_RCPT_1", "6281234567890@s.whatsapp.net", "delivered", now.Add(2*time.Second))
+	_ = mockStore.UpdateMessageReceipt(ctx, "MSG_RCPT_1", "6281234567890@s.whatsapp.net", "read", now.Add(5*time.Second))
+	_ = mockStore.UpdateMessageReceipt(ctx, "MSG_RCPT_1", "6281234567890@s.whatsapp.net", "delivered", now.Add(6*time.Second))
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/messages/MSG_RCPT_1/status", nil)
+	req2.Header.Set("X-API-Key", apiKey)
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for message status, got %d (%s)", w2.Code, w2.Body.String())
+	}
+	if !strings.Contains(w2.Body.String(), `"delivery_status":"read"`) || !strings.Contains(w2.Body.String(), `"delivered_at"`) || !strings.Contains(w2.Body.String(), `"read_at"`) {
+		t.Fatalf("unexpected message status payload: %s", w2.Body.String())
+	}
+
+	// 3. Unknown message ID returns 404
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/messages/DOES_NOT_EXIST/status", nil)
+	req3.Header.Set("X-API-Key", apiKey)
+	w3 := httptest.NewRecorder()
+	router.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown message ID, got %d", w3.Code)
+	}
+}
+
 

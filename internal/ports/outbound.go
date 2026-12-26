@@ -27,6 +27,7 @@ type WhatsAppClientPort interface {
 	SetStatusMessage(ctx context.Context, status string) error
 	SendStatusBroadcast(ctx context.Context, status domain.StatusBroadcastMessage) (string, error)
 	RevokeMessage(ctx context.Context, chatJID string, messageID string) error
+	CheckNumbers(ctx context.Context, phones []string) ([]domain.NumberCheckResult, error)
 	ResetDevice(ctx context.Context) error
 	AddEventHandler(handler func(evt interface{}))
 }
@@ -34,6 +35,7 @@ type WhatsAppClientPort interface {
 // SessionStorePort defines the outbound port for persistent storage of messages and sessions.
 type SessionStorePort interface {
 	SaveMessage(ctx context.Context, msg domain.ChatMessage) error
+	UpdateMessageReceipt(ctx context.Context, messageID string, chatJID string, receiptType string, ts time.Time) error
 	GetMessageByID(ctx context.Context, id string) (*domain.ChatMessage, error)
 	GetMessages(ctx context.Context, chatJID string, limit int) ([]domain.ChatMessage, error)
 	GetAllMessages(ctx context.Context, limit int) ([]domain.ChatMessage, error)

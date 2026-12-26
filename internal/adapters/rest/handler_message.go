@@ -273,3 +273,87 @@ func (h *MessageHandler) SendPresence(w http.ResponseWriter, r *http.Request) {
 		"status":    "ok",
 	})
 }
+
+// CheckNumbersRequest models requests for checking whether phone numbers are registered on WhatsApp.
+type CheckNumbersRequest struct {
+	Phones  []string `json:"phones"`
+	Numbers []string `json:"numbers"`
+	Phone   string   `json:"phone"`
+}
+
+// CheckNumbers queries WhatsApp via IsOnWhatsApp to detect active/inactive numbers.
+func (h *MessageHandler) CheckNumbers(w http.ResponseWriter, r *http.Request) {
+	var phones []string
+	if r.Method == http.MethodGet {
+		raw := r.URL.Query().Get("phones")
+		if raw == "" {
+			raw = r.URL.Query().Get("phone")
+		}
+		for _, p := range strings.Split(raw, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				phones = append(phones, t)
+			}
+		}
+	} else {
+		var req CheckNumbersRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+			return
+		}
+		phones = append(phones, req.Phones...)
+		phones = append(phones, req.Numbers...)
+		if t := strings.TrimSpace(req.Phone); t != "" {
+			phones = append(phones, t)
+		}
+	}
+
+	if len(phones) == 0 {
+		WriteError(w, http.StatusBadRequest, "at least one phone number is required")
+		return
+	}
+
+	results, err := h.waService.CheckNumbers(r.Context(), phones)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotConnected) || errors.Is(err, domain.ErrNotLoggedIn) {
+			WriteError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	activeCount := 0
+	for _, res := range results {
+		if res.IsOnWhatsApp {
+			activeCount++
+		}
+	}
+
+	WriteJSON(w, http.StatusOK, map[string]interface{}{
+		"total":          len(results),
+		"active_count":   activeCount,
+		"inactive_count": len(results) - activeCount,
+		"results":        results,
+	})
+}
+
+// GetMessageStatus returns persisted send/delivered/read receipt status for a message ID.
+func (h *MessageHandler) GetMessageStatus(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		WriteError(w, http.StatusBadRequest, "message id is required")
+		return
+	}
+
+	status, err := h.waService.GetMessageStatus(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, domain.ErrMessageNotFound) {
+			WriteError(w, http.StatusNotFound, "message not found")
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, status)
+}

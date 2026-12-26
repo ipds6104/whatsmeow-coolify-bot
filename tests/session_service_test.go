@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/domain"
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/service"
@@ -107,6 +108,23 @@ func (m *MockClient) RevokeMessage(ctx context.Context, chatJID string, messageI
 	return nil
 }
 
+func (m *MockClient) CheckNumbers(ctx context.Context, phones []string) ([]domain.NumberCheckResult, error) {
+	results := make([]domain.NumberCheckResult, 0, len(phones))
+	for _, p := range phones {
+		isActive := p != "080000000000" && p != "628000000000"
+		res := domain.NumberCheckResult{
+			Query:        p,
+			Normalized:   p,
+			IsOnWhatsApp: isActive,
+		}
+		if isActive {
+			res.JID = "6281234567890@s.whatsapp.net"
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
 func (m *MockClient) ResetDevice(ctx context.Context) error {
 	return nil
 }
@@ -145,7 +163,55 @@ type MockStore struct {
 }
 
 func (m *MockStore) SaveMessage(ctx context.Context, msg domain.ChatMessage) error {
+	if msg.DeliveryStatus == "" && msg.IsFromMe {
+		msg.DeliveryStatus = "sent"
+	}
 	m.messages = append(m.messages, msg)
+	return nil
+}
+
+func (m *MockStore) UpdateMessageReceipt(ctx context.Context, messageID string, chatJID string, receiptType string, ts time.Time) error {
+	for i := range m.messages {
+		if m.messages[i].ID != messageID {
+			continue
+		}
+		switch receiptType {
+		case "", "delivered":
+			if m.messages[i].DeliveredAt == nil {
+				t := ts
+				m.messages[i].DeliveredAt = &t
+			}
+			if m.messages[i].DeliveryStatus != "read" && m.messages[i].DeliveryStatus != "played" {
+				m.messages[i].DeliveryStatus = "delivered"
+			}
+		case "read", "read-self":
+			if m.messages[i].DeliveredAt == nil {
+				t := ts
+				m.messages[i].DeliveredAt = &t
+			}
+			if m.messages[i].ReadAt == nil {
+				t := ts
+				m.messages[i].ReadAt = &t
+			}
+			if m.messages[i].DeliveryStatus != "played" {
+				m.messages[i].DeliveryStatus = "read"
+			}
+		case "played":
+			if m.messages[i].DeliveredAt == nil {
+				t := ts
+				m.messages[i].DeliveredAt = &t
+			}
+			if m.messages[i].ReadAt == nil {
+				t := ts
+				m.messages[i].ReadAt = &t
+			}
+			m.messages[i].DeliveryStatus = "played"
+		case "retry":
+			if m.messages[i].DeliveryStatus == "" || m.messages[i].DeliveryStatus == "sent" {
+				m.messages[i].DeliveryStatus = "retry"
+			}
+		}
+	}
 	return nil
 }
 

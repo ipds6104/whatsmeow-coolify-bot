@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/domain"
@@ -41,6 +42,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_ts ON chat_messages(chat_jid, timestamp DESC)`,
+		`ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(32) NOT NULL DEFAULT ''`,
+		`ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ`,
+		`ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ`,
 	}
 	for i, q := range queries {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
@@ -63,14 +67,25 @@ func (s *Store) SaveMessage(ctx context.Context, msg domain.ChatMessage) error {
 		rawJSON = []byte("{}")
 	}
 
+	deliveryStatus := msg.DeliveryStatus
+	if deliveryStatus == "" && msg.IsFromMe {
+		deliveryStatus = "sent"
+	}
+
 	query := `
-	INSERT INTO chat_messages (id, chat_jid, sender_jid, sender_name, timestamp, is_from_me, text, media_type, has_media, media_info, raw_data)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	INSERT INTO chat_messages (id, chat_jid, sender_jid, sender_name, timestamp, is_from_me, text, media_type, has_media, media_info, raw_data, delivery_status, delivered_at, read_at)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 	ON CONFLICT (id) DO UPDATE SET
 		text = EXCLUDED.text,
 		media_type = EXCLUDED.media_type,
 		has_media = EXCLUDED.has_media,
-		media_info = EXCLUDED.media_info;
+		media_info = EXCLUDED.media_info,
+		delivery_status = CASE
+			WHEN chat_messages.delivery_status IN ('read', 'played') THEN chat_messages.delivery_status
+			WHEN chat_messages.delivery_status = 'delivered' AND EXCLUDED.delivery_status IN ('', 'sent', 'retry') THEN chat_messages.delivery_status
+			WHEN EXCLUDED.delivery_status <> '' THEN EXCLUDED.delivery_status
+			ELSE chat_messages.delivery_status
+		END;
 	`
 	_, err = s.db.ExecContext(ctx, query,
 		msg.ID,
@@ -84,11 +99,84 @@ func (s *Store) SaveMessage(ctx context.Context, msg domain.ChatMessage) error {
 		msg.HasMedia,
 		mediaJSON,
 		rawJSON,
+		deliveryStatus,
+		msg.DeliveredAt,
+		msg.ReadAt,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to save message %s: %w", msg.ID, err)
 	}
 	return nil
+}
+
+// UpdateMessageReceipt monotonically promotes delivery/read status for an outgoing message.
+func (s *Store) UpdateMessageReceipt(ctx context.Context, messageID string, chatJID string, receiptType string, ts time.Time) error {
+	if messageID == "" {
+		return nil
+	}
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+
+	var status string
+	switch receiptType {
+	case "", "delivered":
+		status = "delivered"
+	case "read", "read-self":
+		status = "read"
+	case "played":
+		status = "played"
+	case "retry":
+		status = "retry"
+	default:
+		// Ignore internal/self-device receipts ("sender", "inactive", "peer_msg", "hist_sync")
+		return nil
+	}
+
+	var query string
+	switch status {
+	case "delivered":
+		query = `
+		UPDATE chat_messages
+		SET delivered_at = COALESCE(delivered_at, $2),
+		    delivery_status = CASE
+		        WHEN delivery_status IN ('read', 'played') THEN delivery_status
+		        ELSE 'delivered'
+		    END
+		WHERE id = $1;`
+	case "read":
+		query = `
+		UPDATE chat_messages
+		SET delivered_at = COALESCE(delivered_at, $2),
+		    read_at = COALESCE(read_at, $2),
+		    delivery_status = CASE
+		        WHEN delivery_status = 'played' THEN delivery_status
+		        ELSE 'read'
+		    END
+		WHERE id = $1;`
+	case "played":
+		query = `
+		UPDATE chat_messages
+		SET delivered_at = COALESCE(delivered_at, $2),
+		    read_at = COALESCE(read_at, $2),
+		    delivery_status = 'played'
+		WHERE id = $1;`
+	case "retry":
+		query = `
+		UPDATE chat_messages
+		SET delivery_status = CASE
+		        WHEN delivery_status IN ('', 'sent') THEN 'retry'
+		        ELSE delivery_status
+		    END
+		WHERE id = $1;`
+	}
+
+	if status == "retry" {
+		_, err := s.db.ExecContext(ctx, query, messageID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, query, messageID, ts)
+	return err
 }
 
 // GetMessages queries recent messages from a specific chat or group in descending order.
@@ -98,7 +186,7 @@ func (s *Store) GetMessages(ctx context.Context, chatJID string, limit int) ([]d
 	}
 
 	query := `
-	SELECT id, chat_jid, sender_jid, COALESCE(sender_name, ''), timestamp, is_from_me, COALESCE(text, ''), COALESCE(media_type, ''), has_media, media_info, raw_data
+	SELECT id, chat_jid, sender_jid, COALESCE(sender_name, ''), timestamp, is_from_me, COALESCE(text, ''), COALESCE(media_type, ''), has_media, media_info, raw_data, COALESCE(delivery_status, ''), delivered_at, read_at
 	FROM chat_messages
 	WHERE chat_jid = $1
 	ORDER BY timestamp DESC
@@ -115,6 +203,7 @@ func (s *Store) GetMessages(ctx context.Context, chatJID string, limit int) ([]d
 	for rows.Next() {
 		var msg domain.ChatMessage
 		var mediaJSON, rawJSON []byte
+		var deliveredAt, readAt sql.NullTime
 
 		err := rows.Scan(
 			&msg.ID,
@@ -128,9 +217,20 @@ func (s *Store) GetMessages(ctx context.Context, chatJID string, limit int) ([]d
 			&msg.HasMedia,
 			&mediaJSON,
 			&rawJSON,
+			&msg.DeliveryStatus,
+			&deliveredAt,
+			&readAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scan message error: %w", err)
+		}
+		if deliveredAt.Valid {
+			t := deliveredAt.Time
+			msg.DeliveredAt = &t
+		}
+		if readAt.Valid {
+			t := readAt.Time
+			msg.ReadAt = &t
 		}
 
 		if len(mediaJSON) > 0 && string(mediaJSON) != "null" {
@@ -160,7 +260,7 @@ func (s *Store) GetAllMessages(ctx context.Context, limit int) ([]domain.ChatMes
 	}
 
 	query := `
-	SELECT id, chat_jid, sender_jid, COALESCE(sender_name, ''), timestamp, is_from_me, COALESCE(text, ''), COALESCE(media_type, ''), has_media, media_info, raw_data
+	SELECT id, chat_jid, sender_jid, COALESCE(sender_name, ''), timestamp, is_from_me, COALESCE(text, ''), COALESCE(media_type, ''), has_media, media_info, raw_data, COALESCE(delivery_status, ''), delivered_at, read_at
 	FROM chat_messages
 	ORDER BY timestamp DESC
 	LIMIT $1;
@@ -176,6 +276,7 @@ func (s *Store) GetAllMessages(ctx context.Context, limit int) ([]domain.ChatMes
 	for rows.Next() {
 		var msg domain.ChatMessage
 		var mediaJSON, rawJSON []byte
+		var deliveredAt, readAt sql.NullTime
 
 		err := rows.Scan(
 			&msg.ID,
@@ -189,9 +290,20 @@ func (s *Store) GetAllMessages(ctx context.Context, limit int) ([]domain.ChatMes
 			&msg.HasMedia,
 			&mediaJSON,
 			&rawJSON,
+			&msg.DeliveryStatus,
+			&deliveredAt,
+			&readAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scan message error: %w", err)
+		}
+		if deliveredAt.Valid {
+			t := deliveredAt.Time
+			msg.DeliveredAt = &t
+		}
+		if readAt.Valid {
+			t := readAt.Time
+			msg.ReadAt = &t
 		}
 
 		if len(mediaJSON) > 0 && string(mediaJSON) != "null" {
@@ -217,7 +329,7 @@ func (s *Store) GetAllMessages(ctx context.Context, limit int) ([]domain.ChatMes
 // GetMessageByID retrieves a single message by its unique ID.
 func (s *Store) GetMessageByID(ctx context.Context, id string) (*domain.ChatMessage, error) {
 	query := `
-	SELECT id, chat_jid, sender_jid, COALESCE(sender_name, ''), timestamp, is_from_me, COALESCE(text, ''), COALESCE(media_type, ''), has_media, media_info, raw_data
+	SELECT id, chat_jid, sender_jid, COALESCE(sender_name, ''), timestamp, is_from_me, COALESCE(text, ''), COALESCE(media_type, ''), has_media, media_info, raw_data, COALESCE(delivery_status, ''), delivered_at, read_at
 	FROM chat_messages
 	WHERE id = $1;
 	`
@@ -225,6 +337,7 @@ func (s *Store) GetMessageByID(ctx context.Context, id string) (*domain.ChatMess
 
 	var msg domain.ChatMessage
 	var mediaJSON, rawJSON []byte
+	var deliveredAt, readAt sql.NullTime
 
 	err := row.Scan(
 		&msg.ID,
@@ -238,12 +351,23 @@ func (s *Store) GetMessageByID(ctx context.Context, id string) (*domain.ChatMess
 		&msg.HasMedia,
 		&mediaJSON,
 		&rawJSON,
+		&msg.DeliveryStatus,
+		&deliveredAt,
+		&readAt,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to query message %s: %w", id, err)
+	}
+	if deliveredAt.Valid {
+		t := deliveredAt.Time
+		msg.DeliveredAt = &t
+	}
+	if readAt.Valid {
+		t := readAt.Time
+		msg.ReadAt = &t
 	}
 
 	if len(mediaJSON) > 0 && string(mediaJSON) != "null" {

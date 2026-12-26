@@ -34,6 +34,8 @@ type WhatsAppService interface {
 	SetStatusMessage(ctx context.Context, status string) error
 	SendStatusBroadcast(ctx context.Context, status domain.StatusBroadcastMessage) (string, error)
 	RevokeMessage(ctx context.Context, chatJID string, messageID string) error
+	CheckNumbers(ctx context.Context, phones []string) ([]domain.NumberCheckResult, error)
+	GetMessageStatus(ctx context.Context, messageID string) (*domain.MessageStatusResult, error)
 	GetAntiBanStats() map[string]interface{}
 }
 

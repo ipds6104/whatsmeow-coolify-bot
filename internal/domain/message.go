@@ -40,17 +40,42 @@ type MediaMessage struct {
 
 // ChatMessage represents a received or archived WhatsApp message.
 type ChatMessage struct {
-	ID        string                 `json:"id"`
-	ChatJID   string                 `json:"chat_jid"`
-	SenderJID string                 `json:"sender_jid"`
-	SenderName string                `json:"sender_name,omitempty"`
-	Timestamp time.Time              `json:"timestamp"`
-	IsFromMe  bool                   `json:"is_from_me"`
-	Text      string                 `json:"text,omitempty"`
-	MediaType string                 `json:"media_type,omitempty"`
-	HasMedia  bool                   `json:"has_media"`
-	MediaInfo *MediaDownloadInfo     `json:"media_info,omitempty"`
-	RawData   map[string]interface{} `json:"raw_data,omitempty"`
+	ID             string                 `json:"id"`
+	ChatJID        string                 `json:"chat_jid"`
+	SenderJID      string                 `json:"sender_jid"`
+	SenderName     string                 `json:"sender_name,omitempty"`
+	Timestamp      time.Time              `json:"timestamp"`
+	IsFromMe       bool                   `json:"is_from_me"`
+	Text           string                 `json:"text,omitempty"`
+	MediaType      string                 `json:"media_type,omitempty"`
+	HasMedia       bool                   `json:"has_media"`
+	MediaInfo      *MediaDownloadInfo     `json:"media_info,omitempty"`
+	RawData        map[string]interface{} `json:"raw_data,omitempty"`
+	DeliveryStatus string                 `json:"delivery_status,omitempty"` // sent | delivered | read | played | retry
+	DeliveredAt    *time.Time             `json:"delivered_at,omitempty"`
+	ReadAt         *time.Time             `json:"read_at,omitempty"`
+}
+
+// NumberCheckResult represents whether a phone number is registered on WhatsApp.
+type NumberCheckResult struct {
+	Query          string `json:"query"`
+	Normalized     string `json:"normalized"`
+	IsOnWhatsApp   bool   `json:"is_on_whatsapp"`
+	JID            string `json:"jid,omitempty"`
+	PhoneNumberJID string `json:"phone_number_jid,omitempty"`
+	IsBusiness     bool   `json:"is_business,omitempty"`
+	VerifiedName   string `json:"verified_name,omitempty"`
+}
+
+// MessageStatusResult summarizes send, delivery, and read receipt status for a message.
+type MessageStatusResult struct {
+	MessageID      string     `json:"message_id"`
+	ChatJID        string     `json:"chat_jid"`
+	IsFromMe       bool       `json:"is_from_me"`
+	Timestamp      time.Time  `json:"timestamp"`
+	DeliveryStatus string     `json:"delivery_status"` // sent | delivered | read | played | retry
+	DeliveredAt    *time.Time `json:"delivered_at,omitempty"`
+	ReadAt         *time.Time `json:"read_at,omitempty"`
 }
 
 // MediaDownloadInfo holds decryption parameters needed by whatsmeow to download encrypted media.
