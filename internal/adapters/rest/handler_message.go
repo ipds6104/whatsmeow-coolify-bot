@@ -33,7 +33,16 @@ func (h *MessageHandler) SendText(w http.ResponseWriter, r *http.Request) {
 
 	msgID, err := h.waService.SendText(r.Context(), msg)
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, domain.ErrRateLimitExceeded) ||
+			errors.Is(err, domain.ErrBurstLimitExceeded) ||
+			errors.Is(err, domain.ErrWarmupCapReached) ||
+			errors.Is(err, domain.ErrColdChatHourlyCapReached) ||
+			errors.Is(err, domain.ErrColdChatDailyCapReached) ||
+			errors.Is(err, domain.ErrAccountRestricted) {
+			status = http.StatusTooManyRequests
+		}
+		WriteError(w, status, err.Error())
 		return
 	}
 
@@ -110,7 +119,16 @@ func (h *MessageHandler) SendMedia(w http.ResponseWriter, r *http.Request) {
 
 	msgID, err := h.waService.SendMedia(r.Context(), msg)
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, domain.ErrRateLimitExceeded) ||
+			errors.Is(err, domain.ErrBurstLimitExceeded) ||
+			errors.Is(err, domain.ErrWarmupCapReached) ||
+			errors.Is(err, domain.ErrColdChatHourlyCapReached) ||
+			errors.Is(err, domain.ErrColdChatDailyCapReached) ||
+			errors.Is(err, domain.ErrAccountRestricted) {
+			status = http.StatusTooManyRequests
+		}
+		WriteError(w, status, err.Error())
 		return
 	}
 

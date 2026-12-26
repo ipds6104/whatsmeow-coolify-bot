@@ -40,6 +40,9 @@ type SessionStorePort interface {
 	GetMessages(ctx context.Context, chatJID string, limit int) ([]domain.ChatMessage, error)
 	GetAllMessages(ctx context.Context, limit int) ([]domain.ChatMessage, error)
 	HasSession(ctx context.Context) (bool, error)
+	HasPriorInbound(ctx context.Context, chatJID string) (bool, error)
+	CountOutboundColdChats(ctx context.Context, since time.Time) (int, error)
+	CountOutboundSince(ctx context.Context, since time.Time) (int, error)
 }
 
 // NotifierPort defines the outbound port for sending real-time operational notifications (Discord, Webhooks).
@@ -53,7 +56,11 @@ type NotifierPort interface {
 // AntiBanGuardPort defines the outbound port for message rate-limiting, human typing delays, and warmup tiers.
 type AntiBanGuardPort interface {
 	WaitSendPermit(ctx context.Context, targetJID string) error
+	CheckColdChatPermit(hourlyUsed int, dailyUsed int) error
 	RecordMessageSent(targetJID string)
+	HydrateDailyCount(count int)
+	SetColdCaps(hourlyCap int, dailyCap int)
+	SetRestricted(until time.Time, reason string)
 	GetWarmupStats() map[string]interface{}
 	PruneStale(olderThan time.Duration) int
 	ResetDaily()

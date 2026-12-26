@@ -429,4 +429,50 @@ func TestREST_CheckNumbersAndMessageStatus(t *testing.T) {
 	}
 }
 
+func TestREST_ColdChatLimitReturns429(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "wa_rest_429_*")
+	if err != nil {
+		t.Fatalf("temp dir error: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	mockCli := &MockClient{connected: true, loggedIn: true}
+	mockNotif := &MockNotifier{}
+	mockStore := &MockStore{}
+	now := time.Now()
+	for i := 0; i < 12; i++ {
+		mockStore.messages = append(mockStore.messages, domain.ChatMessage{
+			ID:        "OUT_" + strings.Repeat("A", i+1),
+			ChatJID:   "628111000" + string(rune('a'+i)) + "@s.whatsapp.net",
+			Timestamp: now.Add(-5 * time.Minute),
+			IsFromMe:  true,
+		})
+	}
+	guard := antiban.NewGuard("relaxed") // ColdHourlyCap = 12
+	fileStore, err := backup.NewFileStore(tempDir)
+	if err != nil {
+		t.Fatalf("file store error: %v", err)
+	}
+	sessionSvc := service.NewSessionService(mockCli, mockNotif, mockStore, "6281234567890", "TestBot")
+	waSvc := service.NewWhatsAppService(mockCli, guard, mockStore, audio.NewProcessor())
+	backupSvc := service.NewBackupService(mockCli, mockStore, fileStore)
+	router := rest.NewRouter(rest.RouterConfig{
+		SessionService:  sessionSvc,
+		WhatsAppService: waSvc,
+		BackupService:   backupSvc,
+	})
+
+	body, _ := json.Marshal(domain.TextMessage{
+		Recipient: "628999000999@s.whatsapp.net",
+		Content:   "cold message #13",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/messages/send-text", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected HTTP 429 for cold-chat hourly limit, got %d (body: %s)", w.Code, w.Body.String())
+	}
+}
+
 

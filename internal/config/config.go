@@ -16,8 +16,11 @@ type Config struct {
 	DiscordWebhookURL string
 	WebhookURL        string
 	WebhookRole       string
-	APIKey            string
+	APIKey                string
 	AntibanPreset         string
+	AntibanColdHourlyCap  int
+	AntibanColdDailyCap   int
+	AntibanAutoTyping     bool
 	BackupDir             string
 	BackupRetentionDays   int
 	BackupScheduledGroups []string
@@ -64,6 +67,9 @@ func LoadConfig() *Config {
 		WebhookRole:           getEnv("WEBHOOK_ROLE", "primary_bot"),
 		APIKey:                getEnv("API_KEY", ""),
 		AntibanPreset:         getEnv("ANTIBAN_PRESET", "moderate"),
+		AntibanColdHourlyCap:  getEnvInt("ANTIBAN_COLD_HOURLY_CAP", 0),
+		AntibanColdDailyCap:   getEnvInt("ANTIBAN_COLD_DAILY_CAP", 0),
+		AntibanAutoTyping:     getEnvBool("ANTIBAN_AUTO_TYPING", true),
 		BackupDir:             getEnv("BACKUP_DIR", "/app/backups"),
 		BackupRetentionDays:   getEnvInt("BACKUP_RETENTION_DAYS", 30),
 		BackupScheduledGroups: scheduledGroups,
@@ -108,4 +114,19 @@ func getEnvInt(key string, defaultVal int) int {
 		return defaultVal
 	}
 	return n
+}
+
+func getEnvBool(key string, defaultVal bool) bool {
+	valStr := strings.ToLower(getEnv(key, ""))
+	if valStr == "" {
+		return defaultVal
+	}
+	switch valStr {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return defaultVal
+	}
 }

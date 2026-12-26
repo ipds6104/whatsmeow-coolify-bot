@@ -13,13 +13,15 @@ import (
 
 // MockClient implements ports.WhatsAppClientPort for unit tests
 type MockClient struct {
-	connected bool
-	loggedIn  bool
-	pairCode  string
-	pairErr   error
-	pairCalls int
-	connectErr error
-	sentMsgs  []string
+	connected      bool
+	loggedIn       bool
+	pairCode       string
+	pairErr        error
+	pairCalls      int
+	connectErr     error
+	sendTextErr    error
+	sentMsgs       []string
+	presenceEvents []string
 }
 
 func (m *MockClient) Connect() error {
@@ -60,6 +62,9 @@ func (m *MockClient) PairPhone(ctx context.Context, phone string, clientDisplayN
 }
 
 func (m *MockClient) SendTextMessage(ctx context.Context, to string, text string, replyID string, mentions []string) (string, error) {
+	if m.sendTextErr != nil {
+		return "", m.sendTextErr
+	}
 	m.sentMsgs = append(m.sentMsgs, text)
 	return "MSG_12345", nil
 }
@@ -73,6 +78,7 @@ func (m *MockClient) DownloadMedia(ctx context.Context, info domain.MediaDownloa
 }
 
 func (m *MockClient) SendChatPresence(ctx context.Context, to string, state string) error {
+	m.presenceEvents = append(m.presenceEvents, state)
 	return nil
 }
 
@@ -238,6 +244,48 @@ func (m *MockStore) GetAllMessages(ctx context.Context, limit int) ([]domain.Cha
 
 func (m *MockStore) HasSession(ctx context.Context) (bool, error) {
 	return true, nil
+}
+
+func (m *MockStore) HasPriorInbound(ctx context.Context, chatJID string) (bool, error) {
+	for _, msg := range m.messages {
+		if msg.ChatJID == chatJID && !msg.IsFromMe {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (m *MockStore) CountOutboundColdChats(ctx context.Context, since time.Time) (int, error) {
+	seen := make(map[string]struct{})
+	for _, msg := range m.messages {
+		if !msg.IsFromMe || msg.Timestamp.Before(since) {
+			continue
+		}
+		if strings.HasSuffix(msg.ChatJID, "@g.us") || strings.HasSuffix(msg.ChatJID, "@broadcast") {
+			continue
+		}
+		hadPrior := false
+		for _, prev := range m.messages {
+			if prev.ChatJID == msg.ChatJID && !prev.IsFromMe && prev.Timestamp.Before(msg.Timestamp) {
+				hadPrior = true
+				break
+			}
+		}
+		if !hadPrior {
+			seen[msg.ChatJID] = struct{}{}
+		}
+	}
+	return len(seen), nil
+}
+
+func (m *MockStore) CountOutboundSince(ctx context.Context, since time.Time) (int, error) {
+	count := 0
+	for _, msg := range m.messages {
+		if msg.IsFromMe && !msg.Timestamp.Before(since) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func TestSessionService_ConnectWhenLoggedIn(t *testing.T) {

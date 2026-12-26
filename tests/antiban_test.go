@@ -2,11 +2,14 @@ package tests
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/adapters/antiban"
 	"github.com/ipds6104/whatsmeow-coolify-bot/internal/domain"
+	"github.com/ipds6104/whatsmeow-coolify-bot/internal/service"
 )
 
 func TestAntiBanGuard_Presets(t *testing.T) {
@@ -79,6 +82,74 @@ func TestAntiBanGuard_PruneStaleAndReset(t *testing.T) {
 	stats := guard.GetWarmupStats()
 	if stats["daily_count"] != 0 {
 		t.Errorf("expected daily count 0 after reset, got %v", stats["daily_count"])
+	}
+}
+
+func TestAntiBanGuard_BurstWindowEnforced(t *testing.T) {
+	guard := antiban.NewGuard("strict") // MaxBurst = 5/min
+	for i := 0; i < 5; i++ {
+		guard.RecordMessageSent(fmt.Sprintf("628111111%02d@s.whatsapp.net", i))
+	}
+	err := guard.WaitSendPermit(context.Background(), "62822222200@s.whatsapp.net")
+	if !errors.Is(err, domain.ErrBurstLimitExceeded) {
+		t.Fatalf("expected ErrBurstLimitExceeded, got: %v", err)
+	}
+}
+
+func TestAntiBanGuard_ColdChatCapsAndRestriction(t *testing.T) {
+	guard := antiban.NewGuard("relaxed") // ColdHourlyCap=12, ColdDailyCap=40
+	if err := guard.CheckColdChatPermit(11, 39); err != nil {
+		t.Fatalf("expected permit below cold caps, got: %v", err)
+	}
+	if err := guard.CheckColdChatPermit(12, 20); !errors.Is(err, domain.ErrColdChatHourlyCapReached) {
+		t.Fatalf("expected ErrColdChatHourlyCapReached, got: %v", err)
+	}
+	if err := guard.CheckColdChatPermit(2, 40); !errors.Is(err, domain.ErrColdChatDailyCapReached) {
+		t.Fatalf("expected ErrColdChatDailyCapReached, got: %v", err)
+	}
+	guard.SetRestricted(time.Now().Add(1*time.Hour), "463 reachout timelock")
+	if err := guard.WaitSendPermit(context.Background(), "628123@s.whatsapp.net"); !errors.Is(err, domain.ErrAccountRestricted) {
+		t.Fatalf("expected ErrAccountRestricted, got: %v", err)
+	}
+}
+
+func TestWhatsAppService_AutoTypingAndRestrictionTrip(t *testing.T) {
+	mockCli := &MockClient{connected: true, loggedIn: true}
+	mockStore := &MockStore{}
+	guard := antiban.NewGuard("relaxed")
+	svc := service.NewWhatsAppService(mockCli, guard, mockStore, nil)
+
+	if _, err := svc.SendText(context.Background(), domain.TextMessage{
+		Recipient: "6281234567890@s.whatsapp.net",
+		Content:   "Halo, cek typing presence",
+	}); err != nil {
+		t.Fatalf("SendText failed: %v", err)
+	}
+	if len(mockCli.presenceEvents) != 2 || mockCli.presenceEvents[0] != "composing" || mockCli.presenceEvents[1] != "paused" {
+		t.Fatalf("expected [composing paused], got %v", mockCli.presenceEvents)
+	}
+
+	// SkipTyping bypasses presence cleanly
+	mockCli.presenceEvents = nil
+	if _, err := svc.SendText(context.Background(), domain.TextMessage{
+		Recipient:  "6281234567890@s.whatsapp.net",
+		Content:    "Halo tanpa typing ganda",
+		SkipTyping: true,
+	}); err != nil {
+		t.Fatalf("SendText(SkipTyping) failed: %v", err)
+	}
+	if len(mockCli.presenceEvents) != 0 {
+		t.Fatalf("expected no presence events when SkipTyping=true, got %v", mockCli.presenceEvents)
+	}
+
+	// 463 error trips restriction kill-switch automatically
+	mockCli.sendTextErr = errors.New("error 463: reachout timelock")
+	if _, err := svc.SendText(context.Background(), domain.TextMessage{
+		Recipient:  "6289999999999@s.whatsapp.net",
+		Content:    "trigger restrict",
+		SkipTyping: true,
+	}); !errors.Is(err, domain.ErrAccountRestricted) {
+		t.Fatalf("expected ErrAccountRestricted on 463, got: %v", err)
 	}
 }
 

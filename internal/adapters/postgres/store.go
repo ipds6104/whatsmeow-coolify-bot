@@ -407,3 +407,54 @@ func (s *Store) HasSession(ctx context.Context) (bool, error) {
 
 	return deviceCount > 0, nil
 }
+
+// HasPriorInbound returns true if the given chat already has at least one inbound message from the remote party.
+func (s *Store) HasPriorInbound(ctx context.Context, chatJID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_jid = $1 AND is_from_me = false LIMIT 1);`,
+		chatJID,
+	).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("failed to check prior inbound for %s: %w", chatJID, err)
+	}
+	return exists, nil
+}
+
+// CountOutboundColdChats counts distinct direct-message recipients contacted since the given time
+// who had no prior inbound message before that outbound message.
+func (s *Store) CountOutboundColdChats(ctx context.Context, since time.Time) (int, error) {
+	query := `
+	SELECT COUNT(DISTINCT m.chat_jid)
+	FROM chat_messages m
+	WHERE m.is_from_me = true
+	  AND m.timestamp >= $1
+	  AND m.chat_jid NOT LIKE '%@g.us'
+	  AND m.chat_jid <> 'status@broadcast'
+	  AND m.chat_jid NOT LIKE '%@broadcast'
+	  AND NOT EXISTS (
+		SELECT 1 FROM chat_messages prev
+		WHERE prev.chat_jid = m.chat_jid
+		  AND prev.is_from_me = false
+		  AND prev.timestamp < m.timestamp
+	  );
+	`
+	var count int
+	if err := s.db.QueryRowContext(ctx, query, since).Scan(&count); err != nil {
+		return 0, fmt.Errorf("failed to count outbound cold chats: %w", err)
+	}
+	return count, nil
+}
+
+// CountOutboundSince returns the total number of outbound messages persisted since the given time.
+func (s *Store) CountOutboundSince(ctx context.Context, since time.Time) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM chat_messages WHERE is_from_me = true AND timestamp >= $1;`,
+		since,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("failed to count outbound messages: %w", err)
+	}
+	return count, nil
+}

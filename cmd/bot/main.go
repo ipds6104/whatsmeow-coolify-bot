@@ -72,11 +72,21 @@ func main() {
 	clientAdapter := waAdapter.NewClientAdapter(rawClient, container, waLogger)
 	notifier := discord.NewNotifier(cfg.DiscordWebhookURL, cfg.CoolifyFQDN, cfg.APIKey)
 	guard := antiban.NewGuard(cfg.AntibanPreset)
+	guard.SetColdCaps(cfg.AntibanColdHourlyCap, cfg.AntibanColdDailyCap)
 	pgStore := postgres.NewStore(db)
 
 	log.Println("[MIGRATE] Running database chat_messages migration...")
 	if err := pgStore.Migrate(ctx); err != nil {
 		log.Fatalf("Fatal: database migration failed: %v", err)
+	}
+
+	now := time.Now()
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if count, err := pgStore.CountOutboundSince(ctx, startOfDay); err == nil {
+		guard.HydrateDailyCount(count)
+		log.Printf("[ANTIBAN] Hydrated daily outbound count from Postgres: %d (auto_typing=%v)", count, cfg.AntibanAutoTyping)
+	} else {
+		log.Printf("[ANTIBAN] Warn: failed to hydrate daily count: %v", err)
 	}
 
 	log.Printf("[BACKUP] Initializing backup store at: %s", cfg.BackupDir)
@@ -103,6 +113,7 @@ func main() {
 		pgStore,
 		audioProcessor,
 	)
+	waService.SetAutoTyping(cfg.AntibanAutoTyping)
 
 	backupService := service.NewBackupService(
 		clientAdapter,
